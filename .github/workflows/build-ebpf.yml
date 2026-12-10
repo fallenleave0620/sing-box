@@ -31,6 +31,7 @@ env:
   SOURCE_REPO: reF1nd/sing-box
   GO_VERSION: 1.27.4
 
+jobs:
   resolve:
     name: Resolve version
     runs-on: ubuntu-24.04
