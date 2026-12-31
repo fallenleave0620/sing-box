@@ -1,14 +1,10 @@
 name: Build eBPF Core
 
-# 复刻 CHIZI-0618 / reF1nd 的 eBPF 核心构建（精简标签集：无 naive / gvisor / clash_api）。
-# 版本号规则：<reF1nd 稳定 tag>-ebpf，例如 v1.14.8-reF1nd-ebpf
-# 只编译稳定版 tag（^vX.Y.Z-reF1nd$），alpha / beta / rc 一律跳过；只产出 arm64。
-
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "reF1nd 稳定 tag，如 v1.14.8-reF1nd；留空自动取最新稳定版"
+        description: "指定稳定或 beta tag，留空各取最新"
         required: false
         type: string
       force:
@@ -16,11 +12,15 @@ on:
         required: false
         type: boolean
         default: false
+      verify_existing:
+        description: "验证已发布版本，不替换已有资产（force 优先）"
+        type: boolean
+        default: false
   schedule:
     - cron: "23 4 * * *"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ebpf-core-${{ github.ref }}
@@ -29,91 +29,74 @@ concurrency:
 env:
   BASE_TAGS: with_quic,with_dhcp,with_utls,with_ebpf,badlinkname,tfogo_checklinkname0
   SOURCE_REPO: reF1nd/sing-box
-  GO_VERSION: 1.27.4
+  GO_VERSION: 1.27.5
 
 jobs:
   resolve:
-    name: Resolve version
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      release_tag: ${{ steps.resolve.outputs.release_tag }}
-      binary_version: ${{ steps.resolve.outputs.binary_version }}
-      build: ${{ steps.resolve.outputs.build }}
+      matrix: ${{ steps.tags.outputs.matrix }}
+      publish: ${{ steps.tags.outputs.publish }}
     steps:
-      - name: Resolve latest stable reF1nd tag
-        id: resolve
+      - id: tags
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
           FORCE: ${{ inputs.force }}
+          VERIFY: ${{ inputs.verify_existing }}
         run: |
           set -euo pipefail
-          v="${INPUT_VERSION:-}"
-          if [ -z "$v" ]; then
-            v="$(git ls-remote --tags --refs "https://github.com/${SOURCE_REPO}" \
-                  | sed 's#.*refs/tags/##' \
-                  | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-reF1nd$' \
-                  | sort -V | tail -n1)"
+          stable='^v[0-9]+[.][0-9]+[.][0-9]+-reF1nd([.][0-9]+)?$'
+          beta='^v[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+-reF1nd([.][0-9]+)?$'
+          tags=$(git ls-remote --tags --refs "https://github.com/$SOURCE_REPO.git" | cut -d/ -f3)
+          if [[ -n $VERSION ]]; then
+            [[ $VERSION =~ $stable || $VERSION =~ $beta ]] || exit 1
+            selected=$(grep -Fx -- "$VERSION" <<< "$tags")
+          else
+            selected=$(grep -E "$stable" <<< "$tags" | sort -V | tail -1)
+            preview=$(grep -E "$beta" <<< "$tags" | sort -V | tail -1)
+            selected+=$'\n'"$preview"
           fi
-          [ -n "$v" ] || { echo "::error::找不到任何稳定 tag"; exit 1; }
-          if ! printf '%s' "$v" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+-reF1nd$'; then
-            echo "::error::拒绝非稳定 tag: $v"; exit 1
-          fi
-          if ! curl -fsS -o /dev/null "https://raw.githubusercontent.com/${SOURCE_REPO}/${v}/include/ebpf.go"; then
-            echo "::error::${v} 不含 eBPF 代码（需要 >= v1.14.8-reF1nd）"; exit 1
-          fi
-          tag="${v}-ebpf"
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "binary_version=${v#v}-ebpf" >> "$GITHUB_OUTPUT"
-          state="$(gh release view "$tag" --repo "$GH_REPO" --json isDraft -q .isDraft 2>/dev/null || echo absent)"
-          if [ "$state" = "false" ] && [ "${FORCE:-false}" != "true" ]; then
-            echo "build=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::$tag 已发布，跳过本次构建"
-            exit 0
-          fi
-          echo "build=true" >> "$GITHUB_OUTPUT"
-          if [ "$state" = "absent" ]; then
-            gh release create "$tag" --repo "$GH_REPO" --draft --title "$tag" --notes "$(cat <<'EOF'
-          ### sing-box eBPF 核心（arm64）
-          - 源版本: reF1nd 稳定 tag，见 release 标题
-          - 构建标签: with_quic,with_dhcp,with_utls,with_ebpf,badlinkname,tfogo_checklinkname0
-          - 不含 with_naive_outbound / with_gvisor / with_clash_api
-          - 与 CHIZI-0618 的 android-ebpf 构建参数一致（已去 clash_api、仅 arm64）
-          | 文件 | 用途 |
-          | --- | --- |
-          | sing-box-android-arm64 | Magisk / Android arm64（NDK r29，bionic） |
-          | sing-box-linux-arm64 | 普通 Linux arm64（纯静态，CGO 关闭） |
-          校验: 同目录 .sha256。内核要求见 docs/manual/misc/ebpf-kernel-requirements。
-          EOF
-          )"
-          fi
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false) | .tag_name')
+          matrix='[]'
+          while read -r version; do
+            prerelease=false
+            if [[ $version =~ $beta ]]; then prerelease=true; fi
+            publish=true
+            if grep -Fxq "$version-ebpf" <<< "$published" && [[ $FORCE != true ]]; then
+              echo "Already published $version-ebpf"
+              [[ $VERIFY == true ]] || continue
+              publish=false
+            fi
+            sha=$(gh api "repos/$SOURCE_REPO/commits/refs/tags/$version" --jq .sha)
+            [[ $sha =~ ^[0-9a-f]{40}$ ]]
+            matrix=$(jq -c --arg version "$version" --arg sha "$sha" \
+              --argjson beta "$prerelease" --argjson publish "$publish" \
+              '. + [{$version, $sha, $beta, $publish}]' <<< "$matrix")
+          done <<< "$selected"
+          echo "matrix=$matrix" | tee -a "$GITHUB_OUTPUT"
+          echo "publish=$(jq -c 'map(select(.publish))' <<< "$matrix")" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build android/${{ matrix.goarch }}
+    name: Android arm64 / ${{ matrix.version }}
     needs: resolve
-    if: needs.resolve.outputs.build == 'true'
-    runs-on: ubuntu-24.04
+    if: needs.resolve.outputs.matrix != '[]'
     timeout-minutes: 60
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - goarch: arm64
-            compiler: aarch64-linux-android35-clang
+        include: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ needs.resolve.outputs.version }}
-          fetch-depth: 1
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -121,7 +104,7 @@ jobs:
 
       - name: Setup Android NDK
         id: ndk
-        uses: nttld/setup-ndk@v1
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         with:
           ndk-version: r29
 
@@ -129,117 +112,69 @@ jobs:
         env:
           CGO_ENABLED: "1"
           GOOS: android
-          GOARCH: ${{ matrix.goarch }}
+          GOARCH: arm64
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-          CC: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.compiler }}
-          BINARY_VERSION: ${{ needs.resolve.outputs.binary_version }}
+          CC: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang
+          VERSION: ${{ matrix.version }}
         run: |
           set -euo pipefail
           out="sing-box-android-${GOARCH}"
+          BINARY_VERSION="${VERSION#v}-ebpf"
           go build -v -trimpath -o "$out" -tags "$BASE_TAGS" \
             -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${BINARY_VERSION}' -X 'runtime.godebugDefault=multipathtcp=0,tlssha1=1' -checklinkname=0 -s -w -buildid=" \
             ./cmd/sing-box
-          file "$out"; ls -l "$out"; sha256sum "$out" > "$out.sha256"
+          file "$out"
+          readelf -h "$out" | grep -E "Machine:.*AArch64"
+          readelf -lW "$out" | grep -F /system/bin/linker64
+          sha256sum "$out" > "$out.sha256"
 
       - name: eBPF control-plane tests
         continue-on-error: true
         run: go test -tags with_ebpf ./protocol/ebpf ./common/dialer ./daemon
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sing-box-android-${{ matrix.goarch }}
+          name: android-arm64-${{ matrix.version }}
           path: |
-            sing-box-android-${{ matrix.goarch }}
-            sing-box-android-${{ matrix.goarch }}.sha256
+            sing-box-android-arm64
+            sing-box-android-arm64.sha256
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.resolve.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          gh release upload "$TAG" --repo "$GH_REPO" --clobber \
-            "sing-box-android-${{ matrix.goarch }}" "sing-box-android-${{ matrix.goarch }}.sha256"
-
-  build-linux:
-    name: Build linux/${{ matrix.goarch }}
-    needs: resolve
-    if: needs.resolve.outputs.build == 'true'
-    continue-on-error: true
+  publish:
+    needs: [resolve, build]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.publish != '[]' }}
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - goarch: arm64
+        include: ${{ fromJSON(needs.resolve.outputs.publish) }}
     steps:
-      - name: Checkout sources
-        uses: actions/checkout@v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ needs.resolve.outputs.version }}
-          fetch-depth: 1
-
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-          cache-dependency-path: go.sum
-
-      - name: Build core
+          name: android-arm64-${{ matrix.version }}
+      - name: Publish Android release
         env:
-          CGO_ENABLED: "0"
-          GOOS: linux
-          GOARCH: ${{ matrix.goarch }}
-          BINARY_VERSION: ${{ needs.resolve.outputs.binary_version }}
-        run: |
-          set -euo pipefail
-          out="sing-box-linux-${GOARCH}"
-          go build -v -trimpath -o "$out" -tags "$BASE_TAGS" \
-            -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${BINARY_VERSION}' -X 'runtime.godebugDefault=multipathtcp=0,tlssha1=1' -checklinkname=0 -s -w -buildid=" \
-            ./cmd/sing-box
-          file "$out"; ls -l "$out"; sha256sum "$out" > "$out.sha256"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: sing-box-linux-${{ matrix.goarch }}
-          path: |
-            sing-box-linux-${{ matrix.goarch }}
-            sing-box-linux-${{ matrix.goarch }}.sha256
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.resolve.outputs.release_tag }}
+          TAG: ${{ matrix.version }}-ebpf
+          SHA: ${{ matrix.sha }}
+          BETA: ${{ matrix.beta }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" --repo "$GH_REPO" --clobber \
-            "sing-box-linux-${{ matrix.goarch }}" "sing-box-linux-${{ matrix.goarch }}.sha256"
-
-  publish:
-    name: Publish release
-    needs: [resolve, build]
-    if: needs.resolve.outputs.build == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Publish draft release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.resolve.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          gh release edit "$TAG" --repo "$GH_REPO" --draft=false --title "$TAG"
-          gh release view "$TAG" --repo "$GH_REPO" --json tagName,isDraft,assets \
-            -q '"\(.tagName) draft=\(.isDraft)", (.assets[] | "  \(.name) \(.size)B")'
+          bin=sing-box-android-arm64
+          sha256sum "$bin" | cmp - "$bin.sha256"
+          flags=()
+          if [[ $BETA == true ]]; then flags+=(--prerelease --latest=false); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$bin" "$bin.sha256" --clobber
+            gh release edit "$TAG" --draft=false "${flags[@]}"
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" "${flags[@]}" \
+              --notes "Android arm64 · NDK r29 / API 35 · Go $GO_VERSION
+          Source: https://github.com/$SOURCE_REPO/tree/$SHA
+          Tags: $BASE_TAGS" "$bin" "$bin.sha256"
+          fi
